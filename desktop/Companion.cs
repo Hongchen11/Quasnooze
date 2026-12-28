@@ -55,6 +55,10 @@ public sealed class SpeechSessionGate {
         if (gate.Start(false) != "cancel" || gate.Stop() != "none" || gate.Complete() != "none" || gate.Active) throw new Exception("Mute must cancel a queued restart");
         gate.Start(true); gate.FailedStart();
         if (gate.Start(false) != "wake") throw new Exception("Speech failed-start recovery regression");
+        if (QuasnoozeCompanion.ParseWakeUtterance("Hey Quasnooze") != "") throw new Exception("Bare wake parse regression");
+        if (QuasnoozeCompanion.ParseWakeUtterance("Hey Quasnooze, what time is it") != "what time is it") throw new Exception("One-shot wake parse regression");
+        if (QuasnoozeCompanion.ParseWakeUtterance("I told him about quasnooze") != null) throw new Exception("Mid-sentence non-wake regression");
+        if (!QuasnoozeCompanion.IsVoiceControlApprovalAttempt("yes") || !QuasnoozeCompanion.IsVoiceControlApprovalAttempt("allow once")) throw new Exception("Spoken approval refusal regression");
     }
 }
 
@@ -838,6 +842,7 @@ public static class QuasnoozeCompanion {
     static TextBox Input;
     static Button Wake, Allow, Deny;
     static NotifyIcon Tray;
+    static Quasnooze.QuasnoozePulseBar PulseRibbon;
     static CompanionResources Resources;
     static SpeechRecognitionEngine Recognizer;
     static readonly SpeechSessionGate SpeechGate = new SpeechSessionGate();
@@ -875,6 +880,7 @@ public static class QuasnoozeCompanion {
     static void Phase(string phase, string detail) {
         State.Text = phase.ToUpperInvariant(); Detail.Text = detail;
         if (Tray != null) Tray.Text = ("Quasnooze - " + phase).Substring(0, Math.Min(63, ("Quasnooze - " + phase).Length));
+        if (PulseRibbon != null && !PulseRibbon.IsDisposed) PulseRibbon.SetState(phase, detail, FollowUps, Allow != null && Allow.Visible);
     }
     static void Voice(bool mic, string detail) { Emit(new { type = "voice", mic = mic, detail = detail }); }
     static void SpeechStatus(string status, string detail, string text = "", double? confidence = null) {
@@ -919,14 +925,47 @@ public static class QuasnoozeCompanion {
         if (!allowed) SpeechStatus("denied", "Microphone permission was declined. Press Talk and accept the native consent dialog to retry.");
         return allowed;
     }
+    // Shared quick commands across capture mode and single-utterance wake mode.
+    public static readonly string[] QuickCommandPhrases = new[] {
+        "what time is it", "what is the time", "time", "system status", "computer status",
+        "open calculator", "open notepad", "open file explorer", "open github", "open youtube", "open google",
+        "read my clipboard", "read clipboard", "mute microphone", "stop listening",
+        "stop talking", "cancel current task"
+    };
     // Shared by the resident and WAV probe: common commands must not rely only on free dictation.
     public static void LoadCaptureGrammars(SpeechRecognitionEngine engine, System.Globalization.CultureInfo culture) {
         var builder = new GrammarBuilder(); builder.Culture = culture;
-        builder.Append(new Choices("what time is it", "what is the time", "time", "system status", "computer status",
-            "open calculator", "open notepad", "open file explorer", "open github", "open youtube", "open google",
-            "read my clipboard", "read clipboard", "mute microphone", "stop listening"));
+        builder.Append(new Choices(QuickCommandPhrases));
         engine.LoadGrammar(new Grammar(builder) { Name = "QuasnoozeQuickCommands", Priority = 10 });
         engine.LoadGrammar(new DictationGrammar() { Name = "QuasnoozeDictation" });
+    }
+    // Single-utterance wake grammars: accepts bare "Hey Quasnooze" AND natural one-shot
+    // phrases such as "Hey Quasnooze, what time is it" without pausing in between.
+    public static void LoadWakeGrammars(SpeechRecognitionEngine engine, System.Globalization.CultureInfo culture) {
+        var wakeOnly = new GrammarBuilder(); wakeOnly.Culture = culture;
+        wakeOnly.Append(new Choices("hey quasnooze", "quasnooze"));
+        engine.LoadGrammar(new Grammar(wakeOnly) { Name = "QuasnoozeWakePhrase", Priority = 5 });
+
+        var oneShot = new GrammarBuilder(); oneShot.Culture = culture;
+        oneShot.Append(new Choices("hey quasnooze", "quasnooze"));
+        oneShot.Append(new Choices(QuickCommandPhrases));
+        engine.LoadGrammar(new Grammar(oneShot) { Name = "QuasnoozeOneShotCommands", Priority = 12 });
+    }
+    // Returns "" for bare wake, trailing command for one-shot wake, or null when not a wake phrase.
+    public static string ParseWakeUtterance(string raw) {
+        if (String.IsNullOrWhiteSpace(raw)) return null;
+        string trimmed = raw.Trim();
+        var match = Regex.Match(trimmed, @"^(?:hey\s+)?quasnooze(?:[\s,:\-–]+(.*))?$", RegexOptions.IgnoreCase);
+        if (!match.Success) return null;
+        return match.Groups[1].Success ? match.Groups[1].Value.Trim() : "";
+    }
+    // Wake phrases are never authentication: refuse bare spoken approval words in one-shot mode.
+    public static bool IsVoiceControlApprovalAttempt(string command) {
+        if (String.IsNullOrWhiteSpace(command)) return false;
+        string norm = Regex.Replace(command.Trim().ToLowerInvariant(), @"[^\w\s]", "").Trim();
+        return norm == "yes" || norm == "yeah" || norm == "yep" || norm == "allow" || norm == "approve"
+            || norm == "confirm" || norm == "ok" || norm == "okay" || norm == "proceed" || norm == "do it"
+            || norm == "allow once" || norm == "ok do it";
     }
     static void StartRecognition(bool capture) {
         if (!WantWake || Working || Quitting || CurrentPrompt != null) return;
@@ -940,24 +979,33 @@ public static class QuasnoozeCompanion {
             if (info == null) throw new InvalidOperationException("No English desktop speech recognizer. Install an English speech pack in Windows Settings, then restart Quasnooze. No cloud fallback is used.");
             rec = new SpeechRecognitionEngine(info); Recognizer = rec;
             if (capture) LoadCaptureGrammars(rec, info.Culture);
-            else {
-                var builder = new GrammarBuilder(); builder.Culture = info.Culture;
-                builder.Append(new Choices("hey quasnooze", "quasnooze")); rec.LoadGrammar(new Grammar(builder));
-            }
+            else LoadWakeGrammars(rec, info.Culture);
             rec.InitialSilenceTimeout = TimeSpan.FromSeconds(12);
             rec.BabbleTimeout = TimeSpan.FromSeconds(8);
             rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(650);
             bool reported = false;
             long lastAudioTicks = 0;
+            long lastRibbonAudioTicks = 0;
             rec.AudioLevelUpdated += (s, e) => {
                 long now = DateTime.UtcNow.Ticks;
+                if (now - Interlocked.Read(ref lastRibbonAudioTicks) >= TimeSpan.TicksPerMillisecond * 60) {
+                    Interlocked.Exchange(ref lastRibbonAudioTicks, now);
+                    int level = e.AudioLevel;
+                    Post(() => {
+                        if (Object.ReferenceEquals(Recognizer, rec) && !SpeechGate.Stopping && !Working && PulseRibbon != null && !PulseRibbon.IsDisposed) {
+                            PulseRibbon.SetAudioLevel(level);
+                        }
+                    });
+                }
                 if (now - Interlocked.Read(ref lastAudioTicks) < TimeSpan.TicksPerMillisecond * 250) return;
                 Interlocked.Exchange(ref lastAudioTicks, now);
                 Post(() => { if (Object.ReferenceEquals(Recognizer, rec) && !SpeechGate.Stopping && !Working) Emit(new { type = "audio", level = e.AudioLevel }); });
             };
             rec.SpeechDetected += (s, e) => Post(() => {
-                if (Object.ReferenceEquals(Recognizer, rec) && !SpeechGate.Stopping && !Working && capture)
+                if (Object.ReferenceEquals(Recognizer, rec) && !SpeechGate.Stopping && !Working && capture) {
                     SpeechStatus("hearing", "Audio detected. Finish one instruction, then pause.");
+                    if (PulseRibbon != null && !PulseRibbon.IsDisposed) PulseRibbon.SetState("hearing", "Audio detected. Finish one instruction, then pause.", FollowUps, false);
+                }
             });
             rec.AudioSignalProblemOccurred += (s, e) => Post(() => {
                 if (Object.ReferenceEquals(Recognizer, rec) && !SpeechGate.Stopping && !Working)
@@ -970,16 +1018,45 @@ public static class QuasnoozeCompanion {
             });
             rec.SpeechRecognized += (s, e) => Post(() => {
                 if (!Object.ReferenceEquals(Recognizer, rec) || SpeechGate.Stopping || !WantWake || Working) return;
-                if (e.Result.Confidence < (capture ? 0.45 : 0.78)) {
-                    if (capture) { reported = true; SpeechStatus("rejected", "Low-confidence speech was not executed. Try Talk again and speak clearly into the Windows default microphone.", e.Result.Text, e.Result.Confidence); }
-                    return;
-                }
                 if (capture) {
+                    if (e.Result.Confidence < 0.45) {
+                        reported = true;
+                        SpeechStatus("rejected", "Low-confidence speech was not executed. Try Talk again and speak clearly into the Windows default microphone.", e.Result.Text, e.Result.Confidence);
+                        return;
+                    }
                     string text = e.Result.Text;
                     if (text.Length == 0 || text.Length > 2000) return;
                     reported = true; SpeechStatus("heard", "Recognized locally; sending this instruction to Quasnooze.", text, e.Result.Confidence);
                     StopRecognition(); Working = true; Phase("working", text); Emit(new { type = "command", text = text });
-                } else { StartRecognition(true); }
+                } else {
+                    string oneShot = ParseWakeUtterance(e.Result.Text);
+                    if (oneShot == null) return;
+                    if (oneShot.Length == 0) {
+                        if (e.Result.Confidence < 0.78) return;
+                        StartRecognition(true);
+                        return;
+                    }
+                    if (e.Result.Confidence < 0.65 || oneShot.Length > 2000) return;
+                    if (IsVoiceControlApprovalAttempt(oneShot)) {
+                        SpeechStatus("rejected", "Wake phrase cannot approve sensitive actions. Click Allow in the desktop window instead.", oneShot, e.Result.Confidence);
+                        return;
+                    }
+                    string lower = oneShot.ToLowerInvariant();
+                    if (lower == "mute microphone" || lower == "stop listening") {
+                        WantWake = false; StopRecognition(); Wake.Text = "Enable local wake";
+                        Phase("muting", "Muted by voice command; waiting for Windows to release the microphone.");
+                        Emit(new { type = "state", phase = "muting" });
+                        return;
+                    }
+                    if (lower == "stop talking") {
+                        StopSpeech();
+                        SpeechStatus("one-shot", "Stopped speech output by voice command.", oneShot, e.Result.Confidence);
+                        return;
+                    }
+                    SpeechStatus("one-shot", "Single-utterance wake recognized locally; sending instruction to Quasnooze.", oneShot, e.Result.Confidence);
+                    StopRecognition(); Working = true; Phase("working", oneShot);
+                    Emit(new { type = "command", text = oneShot, wakeMode = "one-shot" });
+                }
             });
             rec.RecognizeCompleted += (s, e) => Post(() => {
                 if (!Object.ReferenceEquals(Recognizer, rec)) return;
@@ -1050,7 +1127,7 @@ public static class QuasnoozeCompanion {
                 // Bounded local speech; never interpret SSML from a model.
                 string spoken = text.Substring(0, Math.Min(text.Length, 1200));
                 CurrentPrompt = res.Speaker.SpeakAsync(spoken);
-                State.Text = "SPEAKING"; Emit(new { type = "state", phase = "speaking" });
+                Phase("speaking", spoken); Emit(new { type = "state", phase = "speaking" });
                 return;
             } catch (InvalidOperationException) { Phase("ready - voice unavailable", text); }
             catch (ArgumentException) { Phase("ready - voice unavailable", text); }
@@ -1334,7 +1411,7 @@ public static class QuasnoozeCompanion {
                     break;
                 case "working": Working = true; StopRecognition(); StopSpeech(); Phase("working", "Local request in progress. Microphone paused."); break;
                 case "state": if (Value(m, "text").Length > 0) Detail.Text = Value(m, "text"); break;
-                case "approval": Approval = Value(m, "id"); ApprovalText = Value(m, "text"); Phase("permission required", ApprovalText); Allow.Visible = ApprovalText.Length <= 1000; Deny.Visible = true; if (ApprovalText.Length > 1000) Detail.Text = "Long action: review the full description and approve in the command deck. " + ApprovalText; Window.Show(); break;
+                case "approval": Approval = Value(m, "id"); ApprovalText = Value(m, "text"); Allow.Visible = ApprovalText.Length <= 1000; Deny.Visible = true; Phase("permission required", ApprovalText); if (ApprovalText.Length > 1000) Detail.Text = "Long action: review the full description and approve in the command deck. " + ApprovalText; Window.Show(); break;
                 case "reply": Reply(Value(m, "text"), Value(m, "speak").ToLowerInvariant() == "true"); break;
                 case "action": NativeAction(m); break;
                 case "os": OsRequest(m); break;
@@ -1364,12 +1441,13 @@ public static class QuasnoozeCompanion {
     }
     public static string SelfTest() {
         SpeechSessionGate.SelfTest();
+        Quasnooze.RibbonLogic.SelfTest();
         QuasnoozeScreen.SelfTest();
         QuasnoozeScreen.OcrSelfTest();
         if (!ValidHttps("https://example.com/") || ValidHttps("javascript:alert(1)") || ValidHttps("https://user:pass@example.com/") || ValidHttps("file:///C:/Windows")) throw new Exception("URL policy regression");
         if (!QuasnoozeWindows.ValidAppKey("spotify") || !QuasnoozeWindows.ValidAppKey("my app 2")) throw new InvalidOperationException("App-name policy rejected a plain name");
         if (QuasnoozeWindows.ValidAppKey("") || QuasnoozeWindows.ValidAppKey("note; echo x") || QuasnoozeWindows.ValidAppKey("../outside") || QuasnoozeWindows.ValidAppKey("sub\\app") || QuasnoozeWindows.ValidAppKey(new string('a', 61))) throw new InvalidOperationException("App-name policy accepted a path or shell string");
-        return "Companion compiled; URL, asynchronous speech lifecycle, app-launch name, screen-grounding and local OCR policies passed. No microphone, UI Automation tree, screenshot, OCR engine or UI was opened.";
+        return "Companion compiled; URL, asynchronous speech lifecycle, Signal Ribbon overlay, app-launch name, screen-grounding and local OCR policies passed. No microphone, UI Automation tree, screenshot, OCR engine or UI was opened.";
     }
     public static void Run() {
         Console.OutputEncoding = new UTF8Encoding(false); Console.InputEncoding = new UTF8Encoding(false);
@@ -1384,18 +1462,29 @@ public static class QuasnoozeCompanion {
         CompanionArt = new PictureBox { Left = 367, Top = 53, Width = 68, Height = 68, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Window.BackColor, AccessibleName = "Quasnooze Fluid Motion voice mark", TabStop = false };
         Window.Controls.AddRange(new Control[] { Brand, State, Detail, Input, CompanionArt });
         ButtonAt("Run", 360, 169, 75, Submit);
-        Wake = ButtonAt("Enable local wake", 20, 210, 160, ToggleWake);
-        ButtonAt("Talk", 188, 210, 65, ListenOnce);
-        ButtonAt("Stop voice", 260, 210, 100, () => { StopSpeech(); if (WantWake && !Working) StartRecognition(false); });
-        ButtonAt("Deck", 367, 210, 68, ShowDeck);
-        Allow = ButtonAt("Allow once", 20, 253, 125, () => { if (Approval.Length > 0 && Confirm("Allow this exact action once?\n\n" + ApprovalText)) { Emit(new { type = "approval", id = Approval, allowed = true }); Approval = ""; Allow.Visible = Deny.Visible = false; } });
-        Deny = ButtonAt("Deny", 155, 253, 95, () => {
+        Action stopVoice = () => { StopSpeech(); if (WantWake && !Working) StartRecognition(false); };
+        Action approvePending = () => {
+            if (Approval.Length > 0 && Confirm("Allow this exact action once?\n\n" + ApprovalText)) {
+                Emit(new { type = "approval", id = Approval, allowed = true });
+                Approval = "";
+                Allow.Visible = Deny.Visible = false;
+                if (PulseRibbon != null && !PulseRibbon.IsDisposed) PulseRibbon.SetState(WantWake ? "armed" : "muted", "Action approved.", FollowUps, false);
+            }
+        };
+        Action denyPending = () => {
             if (Approval.Length > 0) {
                 Emit(new { type = "approval", id = Approval, allowed = false });
             }
             Approval = "";
             Allow.Visible = Deny.Visible = false;
-        });
+            if (PulseRibbon != null && !PulseRibbon.IsDisposed) PulseRibbon.SetState(WantWake ? "armed" : "muted", "Action denied.", FollowUps, false);
+        };
+        Wake = ButtonAt("Enable local wake", 20, 210, 160, ToggleWake);
+        ButtonAt("Talk", 188, 210, 65, ListenOnce);
+        ButtonAt("Stop voice", 260, 210, 100, stopVoice);
+        ButtonAt("Deck", 367, 210, 68, ShowDeck);
+        Allow = ButtonAt("Allow once", 20, 253, 125, approvePending);
+        Deny = ButtonAt("Deny", 155, 253, 95, denyPending);
         Allow.Visible = Deny.Visible = false;
         var shortcutHint = new Label { Text = "Ctrl+Alt+P to talk - local speech - no audio recording", Left = 20, Top = 291, Width = 425, ForeColor = Color.FromArgb(151, 173, 197), Font = new Font("Segoe UI", 8) }; Window.Controls.Add(shortcutHint);
         var menu = new ContextMenuStrip();
@@ -1412,8 +1501,17 @@ public static class QuasnoozeCompanion {
         menu.Items.Add("Toggle start with Windows", null, (s, e) => Startup());
         menu.Items.Add("Quit Quasnooze", null, (s, e) => { Emit(new { type = "quit" }); Quitting = true; Window.Close(); });
         using (var resources = new CompanionResources())
+        using (var pulseRibbon = new Quasnooze.QuasnoozePulseBar())
         using (var tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "Quasnooze - muted", Visible = true, ContextMenuStrip = menu }) {
             Resources = resources;
+            PulseRibbon = pulseRibbon;
+            pulseRibbon.ContextMenuStrip = menu;
+            pulseRibbon.OnPrimaryClick = ListenOnce;
+            pulseRibbon.OnStopClick = stopVoice;
+            pulseRibbon.OnDeckClick = () => { Window.Show(); Window.Activate(); };
+            pulseRibbon.OnAllowClick = approvePending;
+            pulseRibbon.OnDenyClick = denyPending;
+            pulseRibbon.OnTalkClick = ListenOnce;
             Tray = tray;
             tray.DoubleClick += (s, e) => Window.Show();
             Window.Hotkey = ListenOnce;
@@ -1451,6 +1549,7 @@ public static class QuasnoozeCompanion {
                     CompanionArt.Image = null;
                 }
                 UnregisterHotKey(Window.Handle, 708);
+                PulseRibbon = null;
                 Resources = null;
             }
         }

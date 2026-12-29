@@ -49,7 +49,8 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { extract, putAttachment, takeAttachments, MAX_BYTES } from "./attachments.js";
 import { config } from "./config.js";
 import { brain, modelCommand } from "./brain.js";
-import { runAgent, answerApproval, pendingApprovals, pendingApprovalsFor, answerApprovalFor } from "./agent.js";
+import { runAgent, answerApproval, pendingApprovals, pendingApprovalsFor, answerApprovalFor, prepareSpeculativePreview, previewPreparedSpeculativeTurn } from "./agent.js";
+import { SpeculativePreviewCache } from "./speculative-cache.js";
 import {
   ensureData, loadMemory, saveMemory, remember, forget, correctMemory,
   listSessions, loadSession, deleteSession, loadTasks, saveTask, updateTask, deleteTask,
@@ -144,7 +145,7 @@ const betaFlagship = createBetaFlagshipDemo({
 });
 
 import { registerSender } from "./outbound.js";
-import { normalizeStages, stats as turnStats } from "./telemetry.js";
+import { normalizeStages, stats as turnStats, record } from "./telemetry.js";
 import { capabilitySummary, listCapabilities } from "./capabilities.js";
 import { TELEMETRY_SCHEMA, previewTelemetryPayload } from "./telemetry-preview.js";
 import { costSummary, costLedger, spendState } from "./cost.js";
@@ -152,6 +153,13 @@ import { ctx as ctxWindow } from "./budget.js";
 import { createTurnStreamStore, normalizeIdempotencyKey, parseEventId } from "./event-stream.js";
 
 export const turnStreams = createTurnStreamStore();
+
+// Short-lived, memory-only previews for issue #179. The cache records counters
+// through the same redacting telemetry door as turns; no prompt or answer is
+// persisted. The final /api/chat request consumes an id exactly once.
+export const speculativePreviews = new SpeculativePreviewCache({
+  onTelemetry: (event) => record(event),
+});
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -513,6 +521,7 @@ async function handleApi(req, res, url) {
       pendingReminders: pendingReminders().length,
       streaming: true,
       guard: !config.disableGuard,
+      speculativePrefetch: config.speculativePrefetch,
       // p50/p95, error rate and how often the honesty guard raises a flag —
       // the last of those decides whether the guard is worth keeping on.
       turns: turnStats(),
@@ -756,13 +765,76 @@ async function handleApi(req, res, url) {
     return json(res, cancelled.ok ? 200 : 404, cancelled);
   }
 
+  if (path === "/api/voice/speculative/cancel" && req.method === "POST") {
+    // Best-effort browser invalidation. A missing/expired id is harmless; the
+    // session binding prevents one conversation cancelling another's preview.
+    const body = await readBody(req, 8_000);
+    const sessionId = String(body.sessionId || "web-main").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const id = String(body.id || "").trim();
+    if (!id || id.length > 200) return json(res, 400, { error: "preview id required" });
+    return json(res, 200, { ok: true, discarded: speculativePreviews.discard(sessionId, id) });
+  }
+
+  if (path === "/api/voice/speculative" && req.method === "POST") {
+    // A provisional, text-only model call for a high-confidence partial. The
+    // response contains an opaque id, never the provisional answer or prompt.
+    const body = await readBody(req, 16_000);
+    if (!config.speculativePrefetch) return json(res, 202, { accepted: false, reason: "disabled" });
+    const sessionId = String(body.sessionId || "web-main").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const prepared = prepareSpeculativePreview({
+      sessionId,
+      text: body.text,
+      channel: "web",
+      confidence: body.confidence,
+    });
+    if (!prepared.eligible) return json(res, 202, { accepted: false, reason: prepared.reason });
+
+    const reserved = speculativePreviews.reserve(sessionId);
+    if (!reserved.ok) return json(res, 202, { accepted: false, reason: reserved.reason });
+    const previewAbort = new AbortController();
+    let storedId = null;
+    const cancelPreview = () => {
+      // A normal response also emits close; only an unfinished response is a
+      // client disconnect and must abandon the guess.
+      if (res.writableEnded) return;
+      previewAbort.abort();
+      if (storedId) speculativePreviews.discard(sessionId, storedId);
+      speculativePreviews.cancel(reserved.reservation);
+    };
+    res.on("close", cancelPreview);
+    try {
+      const result = await previewPreparedSpeculativeTurn(prepared, { signal: previewAbort.signal });
+      if (previewAbort.signal.aborted) {
+        cancelPreview();
+        return;
+      }
+      if (!result.eligible) {
+        speculativePreviews.cancel(reserved.reservation);
+        return json(res, 202, { accepted: false, reason: result.reason });
+      }
+      const stored = speculativePreviews.put(sessionId, result.preview, reserved.reservation);
+      storedId = stored.id;
+      return json(res, 202, { accepted: true, id: stored.id, expiresAt: stored.expiresAt });
+    } catch {
+      speculativePreviews.cancel(reserved.reservation);
+      if (storedId) speculativePreviews.discard(sessionId, storedId);
+      if (!previewAbort.signal.aborted) return json(res, 202, { accepted: false, reason: "preview-unavailable" });
+    } finally {
+      res.off("close", cancelPreview);
+    }
+  }
+
   if (path === "/api/chat" && req.method === "POST") {
     // The one instant the browser and the server can both name: arrival here.
     const arrivedAt = Date.now();
     const body = await readBody(req);
     const text = String(body.text || "").trim();
-    if (!text) return json(res, 400, { error: "text required" });
     const sessionId = String(body.sessionId || "web-main").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const speculativeId = String(body.speculativeId || "").trim();
+    if (!text) {
+      if (speculativeId) speculativePreviews.discard(sessionId, speculativeId);
+      return json(res, 400, { error: "text required" });
+    }
 
     const idempotencyKey = normalizeIdempotencyKey(
       req.headers["idempotency-key"] ?? body.idempotencyKey ?? null,
@@ -795,6 +867,9 @@ async function handleApi(req, res, url) {
     });
 
     if (acquired.duplicate) {
+      // A replay must not leave a second, unused preview behind. If the original
+      // turn already took it, this is a harmless no-op.
+      if (speculativeId) speculativePreviews.discard(sessionId, speculativeId);
       if (acquired.evicted || !acquired.turn) {
         return json(res, 410, {
           error: "already evicted — this Idempotency-Key already ran and its replay buffer expired",
@@ -813,6 +888,7 @@ async function handleApi(req, res, url) {
 
     const turn = acquired.turn;
     attachTurnStream(res, { sessionId, turn });
+    let speculative = null;
 
     // Approval replies typed into the panel ("yes" / "no").
     //
@@ -824,6 +900,7 @@ async function handleApi(req, res, url) {
       const yes = /^(yes|y|allow|ok|approve)$/i.test(text);
       const no = /^(no|n|deny|stop|cancel)$/i.test(text);
       if (yes || no) {
+        if (speculativeId) speculativePreviews.discard(sessionId, speculativeId);
         answerApprovalFor({ sessionId, channel: "web" }, yes);
         turn.emit("final", { text: yes ? "✦ Allowed. On it." : "✦ Denied — I'll leave that alone.", trace: [], sessionId });
         turn.finish();
@@ -831,6 +908,7 @@ async function handleApi(req, res, url) {
       }
     }
     try {
+      if (speculativeId) speculative = speculativePreviews.take(sessionId, speculativeId);
       const modelReply = await modelCommand(text);
       if (modelReply !== null) {
         turn.emit("final", { text: modelReply, trace: [], sessionId });
@@ -851,6 +929,7 @@ async function handleApi(req, res, url) {
         channel: "web",
         target: sessionId,
         confidence,
+        speculative,
         stages,
         stageAnchor: arrivedAt,
         signal: abort.signal,
@@ -886,6 +965,9 @@ async function handleApi(req, res, url) {
       console.error("[quasnooze] chat failed:", err);
       turn.emit("error", { message: "the agent hit an internal error — see the server log" });
     } finally {
+      // If an early return or error prevented the agent from settling the
+      // preview, record an honest discard. The cache callback is idempotent.
+      speculative?.onOutcome?.(false);
       turn.finish();
     }
     return;

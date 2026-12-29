@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 
 import { fit } from "../src/budget.js";
 import { analyzeVoiceAmbiguity, resolveDisambiguationReply, parseSpokenNumbers } from "../src/voice/disambiguate.js";
+import { buildRecoveryPlan, executeRecoveryAction } from "../src/agent/recovery-plan.js";
 import { DesktopRuntime } from "../src/desktop.js";
 
 const ROOT = resolve(".");
@@ -177,6 +178,63 @@ test("P0 #3: DesktopRuntime clarifies ambiguous spoken timer and resolves on nat
   assert.equal(agentCalls, 0);
 });
 
+test("P0 #3b: clarification understands negation, corrections and cancellation", () => {
+  const pending = analyzeVoiceAmbiguity("set a timer for 15 minutes", 0.7);
+
+  // "No, I meant fifty." — the negation rejects the previous offer, fifty wins.
+  assert.equal(resolveDisambiguationReply(pending, "No, I meant fifty.").text, "set a timer for 50 minutes");
+  // "Fifty, not fifteen." — correction order: fifty confirmed, fifteen rejected.
+  const r2 = resolveDisambiguationReply(pending, "Fifty, not fifteen.");
+  assert.equal(r2.status, "resolved");
+  assert.equal(r2.text, "set a timer for 50 minutes");
+  // "Neither." — explicit refusal.
+  assert.equal(resolveDisambiguationReply(pending, "Neither.").status, "cancelled");
+  // #411 represents a corrected number as a resolved, marked correction.
+  const r4 = resolveDisambiguationReply(pending, "Actually, make it twenty.");
+  assert.equal(r4.status, "resolved");
+  assert.equal(r4.text, "set a timer for 20 minutes");
+  assert.equal(r4.selected.corrected, true);
+  // "Cancel that." / "Forget the timer." — cancellation, never execution.
+  assert.equal(resolveDisambiguationReply(pending, "Cancel that.").status, "cancelled");
+  assert.equal(resolveDisambiguationReply(pending, "Forget the timer.").status, "cancelled");
+  // A genuinely new command is not an answer to the pending question. The
+  // desktop runtime supersedes the slot; the resolver must not guess an answer.
+  const r7 = resolveDisambiguationReply(pending, "Start a different timer.");
+  assert.equal(r7.status, "unmatched");
+  assert.equal(r7.reask, false);
+  // "Not fifteen" selects the other offered candidate, never fifteen.
+  assert.equal(resolveDisambiguationReply(pending, "Not fifteen").text, "set a timer for 50 minutes");
+
+  // Plain confirmations still work unchanged.
+  assert.equal(resolveDisambiguationReply(pending, "fifteen").text, "set a timer for 15 minutes");
+  assert.equal(resolveDisambiguationReply(pending, "fifty").text, "set a timer for 50 minutes");
+});
+
+test("P0 #3c: DesktopRuntime re-asks on an unclear clarification reply and never executes it", async () => {
+  let agentCalls = 0;
+  const rt = new DesktopRuntime({ agent: async () => { agentCalls += 1; return { text: "nope" }; } });
+  rt.bridge = { send() {} };
+  rt.state.speech = { text: "set a timer for 15 minutes", confidence: 0.7 };
+  const ask = await rt.request("set a timer for 15 minutes");
+  assert.equal(ask.needsClarification, true);
+  assert.equal(rt.timers.length, 0);
+
+  // A contradictory answer must re-ask and must not start either timer.
+  rt.state.speech = { text: "fifteen, not fifteen", confidence: 0.95 };
+  const reask = await rt.request("fifteen, not fifteen");
+  assert.equal(reask.needsClarification, true);
+  assert.equal(reask.clarification, "reasked");
+  assert.equal(rt.timers.length, 0, "a contradictory candidate must never execute");
+  assert.equal(agentCalls, 0);
+
+  // A correction on the re-asked clarification then resolves.
+  rt.state.speech = { text: "fifty", confidence: 0.95 };
+  const done = await rt.request("fifty");
+  assert.equal(done.ok, true);
+  assert.equal(rt.timers.length, 1);
+  assert.equal(agentCalls, 0);
+});
+
 test("P1 #4: Trust Center Recovery Card wires all 4 actions to /api/recovery-plan/validate with zero innerHTML", () => {
   const html = readFileSync(join(ROOT, "public/trust-center.html"), "utf8");
   const js = readFileSync(join(ROOT, "public/trust-center.js"), "utf8");
@@ -294,4 +352,113 @@ test("P1 #410: DesktopRuntime re-asks contradictory replies and honors correctio
   r = await speak("what time is it", 0.95);
   assert.equal(r.needsClarification, undefined);
   assert.equal(rt.pendingClarification, null, "superseded clarification is cleared");
+});
+
+test("P1 #4b: recovery execution produces its own verified receipts for retry, undo and dismiss", async () => {
+  const plan = buildRecoveryPlan({
+    receipts: [
+      { stepIndex: 0, tool: "move_file", status: "applied", ok: true, journalId: "j-b1-o1", label: "move report.pdf" },
+      { stepIndex: 1, tool: "read_file", status: "failed", error: "ENOENT", label: "read invoice.pdf" },
+    ],
+  });
+
+  // dismiss — a verified no-op that keeps the completed work.
+  const dismissed = await executeRecoveryAction(plan, "dismiss");
+  assert.equal(dismissed.verified, true);
+  assert.equal(dismissed.receipts[0].status, "kept");
+
+  // retry — the injected executor re-runs the failed read step.
+  const retried = await executeRecoveryAction(plan, "retry_failed_step", {
+    executors: { read_file: async () => ({ ok: true, verified: true, content: "invoice" }) },
+  });
+  assert.equal(retried.verified, true);
+  assert.equal(retried.outcome, "RETRY_SUCCEEDED");
+  assert.equal(retried.receipts[0].status, "retried");
+
+  // undo — the injected handler reverses the applied move.
+  const undone = await executeRecoveryAction(plan, "undo_applied", {
+    undoHandlers: { move_file: async () => ({ ok: true, verified: true, restored: 1 }) },
+  });
+  assert.equal(undone.verified, true);
+  assert.equal(undone.outcome, "UNDO_SUCCEEDED");
+  assert.equal(undone.receipts[0].status, "undone");
+});
+
+test("P1 #4c: recovery execution refuses without approval and reports not_executable honestly", async () => {
+  const plan = buildRecoveryPlan({
+    receipts: [{ stepIndex: 0, tool: "move_file", status: "applied", ok: true, journalId: "j-b1-o1", label: "move report.pdf" }],
+  });
+
+  // An action that mutates state but has no undo handler must not claim success.
+  const noHandler = await executeRecoveryAction(plan, "undo_applied");
+  assert.equal(noHandler.verified, false);
+  assert.equal(noHandler.receipts[0].status, "not_executable");
+  assert.match(noHandler.receipts[0].reason, /No undo handler/);
+
+  // A refused action returns REFUSED, never a receipt.
+  const refused = await executeRecoveryAction(plan, "invented_action");
+  assert.equal(refused.allowed, false);
+  assert.equal(refused.outcome, "REFUSED");
+  assert.equal(refused.receipts.length, 0);
+});
+
+test("P1 #4d: client-supplied recovery plans cannot bypass verified execution", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "qn-rec-exec-"));
+  const port = 18000 + Math.floor(Math.random() * 1500);
+  const child = spawn(process.execPath, [join(ROOT, "src/index.js")], {
+    env: {
+      ...process.env,
+      LLM_PROVIDER: "mock",
+      PINCH_KEY: "",
+      PINCH_PORT: String(port),
+      PINCH_HOME: tmp,
+      PINCH_WORKSPACE: tmp,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    let up = false;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/capabilities`);
+        if (res.ok) { up = true; break; }
+      } catch {}
+    }
+    assert.ok(up, "server must start");
+
+    const receipts = [
+      { stepIndex: 0, tool: "move_file", status: "applied", ok: true, journalId: "j-b1-o1", label: "move report.pdf" },
+    ];
+    const planRes = await fetch(`http://127.0.0.1:${port}/api/recovery-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ receipts }),
+    });
+    const plan = await planRes.json();
+
+    // The old client-plan payload is not an execution grant. It must be
+    // rejected instead of being allowed to dismiss or mutate anything.
+    const clientPlanRes = await fetch(`http://127.0.0.1:${port}/api/recovery-plan/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ plan, actionId: "dismiss" }),
+    });
+    const clientPlan = await clientPlanRes.json();
+    assert.equal(clientPlanRes.status, 400);
+    assert.match(clientPlan.error, /executionId/);
+
+    // A forged stored-execution id/token is refused as well; only the
+    // single-use grant issued by /api/recovery-plan/analyze can authorize work.
+    const forgedRes = await fetch(`http://127.0.0.1:${port}/api/recovery-plan/execute`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ executionId: "not-stored", actionId: "dismiss", approvalToken: "forged" }),
+    });
+    assert.equal(forgedRes.status, 404);
+    assert.match((await forgedRes.json()).error, /No stored execution/);
+  } finally {
+    child.kill();
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

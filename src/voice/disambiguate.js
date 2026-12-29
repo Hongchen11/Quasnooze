@@ -18,6 +18,10 @@ const TEEN_TY_PAIRS = new Map([
 ]);
 
 const WORD_TO_NUM = new Map([
+  ["zero", 0], ["one", 1], ["two", 2], ["three", 3], ["four", 4],
+  ["five", 5], ["six", 6], ["seven", 7], ["eight", 8], ["nine", 9],
+  ["ten", 10], ["eleven", 11], ["twelve", 12],
+  ["twenty", 20],
   ["thirteen", 13], ["thirty", 30],
   ["fourteen", 14], ["forty", 40],
   ["fifteen", 15], ["fifty", 50],
@@ -306,6 +310,9 @@ export function resolveDisambiguationReply(pending, replyText) {
   if (/^(no|nope|cancel|stop|nevermind|never mind|forget it|forget that|neither|neither one|none|none of them|cancel it|cancel that)$/.test(joined)) {
     return { status: "cancelled" };
   }
+  // Keep the branch's explicit refusal phrases ("forget the timer",
+  // "cancel that timer", …) without executing the pending action.
+  if (/^(cancel|stop|forget)\b/.test(joined)) return { status: "cancelled" };
 
   // Low-confidence confirm/cancel pendings: affirmation resolves the original,
   // a fresh multi-word utterance replaces it, "not that" cancels.
